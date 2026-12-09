@@ -62,6 +62,7 @@
       <h2>Paused</h2>
       <div class="row">Sound <button class="toggle" id="tSound"></button></div>
       <div class="row">Vibration <button class="toggle" id="tHaptic"></button></div>
+      <div class="row">Tilt &amp; shake <button class="toggle" id="tTilt"></button></div>
       <button class="btn primary" id="bResume">Resume</button>
       <button class="btn" id="bHow">How to play</button>
       <button class="btn" id="bNew">New game</button>
@@ -73,6 +74,7 @@
         <li>Pick a blob from the tray at the top (tap it; the outlined one is selected).</li>
         <li>Drag to aim and let go to fling it into the box. A quick tap drops it where you tap.</li>
         <li>Two blobs with the same number squish together into one worth double.</li>
+        <li>Tilt the phone to slosh the blobs around, or give it a shake. (Turn this off in the menu.)</li>
         <li>If a blob stays poking out over the top of the box, the game is over.</li>
       </ul>
       <button class="btn primary" id="bHelpOk">Got it</button>
@@ -101,8 +103,9 @@ const W = 100, H = 100;          // box interior (world units, y down; rim at y=
 const TRAY_Y = -13;              // tray (queue) centre line above the box
 const VIEW_TOP = -24, VIEW_BOT = H + 5;
 const G = 330;                   // gravity
-const SUB = 4, FDT = 1 / 60, DT = FDT / SUB;
-const ITER = 2;
+const SUB = 5, FDT = 1 / 60, DT = FDT / SUB;
+const ITER = 3;
+const TUNE = { skin: 0.006, bend: 0.015, round: 0.0005 };
 const MAX_L = 20;
 const COLORS = ["#ff3b3b","#ffa726","#ffd84f","#2bf0b4","#2e86ff","#9b30ff","#ff2ea6","#ff6a2b",
   "#d7f72b","#39e639","#2ef2f2","#3346ff","#e9e9ff","#ffb3e6","#8c6bff","#ffd700",
@@ -114,7 +117,7 @@ const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
 // ---------- persistent settings ----------
 function lsGet(k, d) { try { const v = localStorage.getItem(k); return v === null ? d : JSON.parse(v); } catch (e) { return d; } }
 function lsSet(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} }
-const settings = Object.assign({ sound: true, haptic: true }, lsGet("squish.settings", {}));
+const settings = Object.assign({ sound: true, haptic: true, tilt: true }, lsGet("squish.settings", {}));
 let best = lsGet("squish.best", 0);
 
 // ---------- blob ----------
@@ -124,15 +127,17 @@ class Blob {
     this.id = nextId++;
     this.L = L;
     this.r = radiusOf(L);
-    const n = this.n = clamp(Math.round(10 + this.r * 0.85), 12, 28);
+    const n = this.n = clamp(Math.round(2 * Math.PI * this.r / 2.1), 14, 56);
     this.x = new Float64Array(n); this.y = new Float64Array(n);
     this.ox = new Float64Array(n); this.oy = new Float64Array(n);
     this.qx = new Float64Array(n); this.qy = new Float64Array(n);
+    this.gx = new Float64Array(n); this.gy = new Float64Array(n);
     for (let i = 0; i < n; i++) {
       const a = (i / n) * Math.PI * 2;
       this.qx[i] = Math.cos(a) * this.r; this.qy[i] = Math.sin(a) * this.r;
     }
     this.A0 = 0.5 * n * this.r * this.r * Math.sin(2 * Math.PI / n);
+    this.L0 = 2 * this.r * Math.sin(Math.PI / n);    // rest edge length of the skin
     this.im = n / (this.r * this.r);         // inverse mass per particle
     this.grow = startScale || 1;
     this.angle = 0; this.age = 0; this.flash = 0; this.danger = 0;
@@ -172,72 +177,59 @@ class Blob {
     for (let i = 0, j = n - 1; i < n; j = i++) s += this.x[j] * this.y[i] - this.x[i] * this.y[j];
     return 0.5 * s;
   }
-  // shape matching (rotation only) + pressure
-  shapeMatch(k, kp) {
-    const n = this.n;
+  // Water-balloon model: stretchy skin (edge springs), smoothing, incompressible water (exact area
+  // constraint) and only a faint memory of the round shape, used mainly to track rotation for the label.
+  solve() {
+    const n = this.n, x = this.x, y = this.y, g = this.grow;
+    // surface tension wins on small drops, so they stay rounder; big bags sag more
+    const small = clamp((12 - this.r) / 7, 0, 1);
+    const L0 = this.L0 * g, ks = TUNE.skin * clamp(12 / this.r, 0.6, 2.4);
+    for (let i = 0, j = n - 1; i < n; j = i++) {
+      const dx = x[i] - x[j], dy = y[i] - y[j];
+      const d = Math.sqrt(dx * dx + dy * dy) || 1e-9;
+      const k = ks * 0.5 * (d - L0) / d;
+      x[i] -= dx * k; y[i] -= dy * k; x[j] += dx * k; y[j] += dy * k;
+    }
+    // gentle smoothing everywhere, strong smoothing only on sharp kinks so the skin never folds or spikes
+    const kb = TUNE.bend + 0.035 * small;
+    for (let i = 0; i < n; i++) {
+      const a = i === 0 ? n - 1 : i - 1, b = i + 1 === n ? 0 : i + 1;
+      const ux = x[i] - x[a], uy = y[i] - y[a], vx = x[b] - x[i], vy = y[b] - y[i];
+      const turn = Math.abs(Math.atan2(ux * vy - uy * vx, ux * vx + uy * vy));
+      const k = kb + (turn > 0.7 ? Math.min(0.5, (turn - 0.7) * 0.6) : 0);
+      x[i] += ((x[a] + x[b]) * 0.5 - x[i]) * k;
+      y[i] += ((y[a] + y[b]) * 0.5 - y[i]) * k;
+    }
     this.centre();
     const cx = this.cx, cy = this.cy;
     let num = 0, den = 0;
     for (let i = 0; i < n; i++) {
-      const dx = this.x[i] - cx, dy = this.y[i] - cy;
+      const dx = x[i] - cx, dy = y[i] - cy;
       num += this.qx[i] * dy - this.qy[i] * dx;
       den += this.qx[i] * dx + this.qy[i] * dy;
     }
     const th = Math.atan2(num, den);
     this.angle = th;
-    const c = Math.cos(th), s = Math.sin(th), g = this.grow;
+    const c = Math.cos(th), s = Math.sin(th), km = TUNE.round + 0.004 * small;
     for (let i = 0; i < n; i++) {
-      const gx = cx + (c * this.qx[i] - s * this.qy[i]) * g;
-      const gy = cy + (s * this.qx[i] + c * this.qy[i]) * g;
-      this.x[i] += (gx - this.x[i]) * k;
-      this.y[i] += (gy - this.y[i]) * k;
+      x[i] += (cx + (c * this.qx[i] - s * this.qy[i]) * g - x[i]) * km;
+      y[i] += (cy + (s * this.qx[i] + c * this.qy[i]) * g - y[i]) * km;
     }
-    // pressure: restore area along vertex normals
-    const A = this.area(), At = this.A0 * g * g;
-    let per = 0;
-    for (let i = 0, j = n - 1; i < n; j = i++) per += Math.hypot(this.x[i] - this.x[j], this.y[i] - this.y[j]);
-    const push = clamp(kp * (At - A) / Math.max(per, 1e-3), -0.5, 0.5);
-    if (Math.abs(push) > 1e-5) {
-      const nx = new Float64Array(n), ny = new Float64Array(n);
-      for (let i = 0; i < n; i++) {
-        const a = (i + n - 1) % n, b = (i + 1) % n;
-        let tx = this.x[b] - this.x[a], ty = this.y[b] - this.y[a];
-        const l = Math.hypot(tx, ty) || 1;
-        nx[i] = ty / l; ny[i] = -tx / l;
-      }
-      for (let i = 0; i < n; i++) { this.x[i] += nx[i] * push; this.y[i] += ny[i] * push; }
+    // volume: water doesn't compress
+    const C = this.area() - this.A0 * g * g;
+    let ss = 0;
+    const gx = this.gx, gy = this.gy;
+    for (let i = 0; i < n; i++) {
+      const a = i === 0 ? n - 1 : i - 1, b = i + 1 === n ? 0 : i + 1;
+      gx[i] = 0.5 * (y[b] - y[a]); gy[i] = 0.5 * (x[a] - x[b]);
+      ss += gx[i] * gx[i] + gy[i] * gy[i];
     }
+    let lam = -C / (ss || 1e-9);
+    const lim = 1.0 / Math.sqrt(ss / n || 1e-9);   // at most ~1 unit per vertex per pass
+    if (lam > lim) lam = lim; else if (lam < -lim) lam = -lim;
+    for (let i = 0; i < n; i++) { x[i] += gx[i] * lam; y[i] += gy[i] * lam; }
   }
-  // plasticity: rest shape slowly adopts current shape so packed blobs keep flat sides
-  plastic(rate) {
-    const n = this.n;
-    this.centre();
-    const c = Math.cos(-this.angle), s = Math.sin(-this.angle), g = this.grow;
-    let mx = 0, my = 0;
-    for (let i = 0; i < n; i++) {
-      const dx = (this.x[i] - this.cx) / g, dy = (this.y[i] - this.cy) / g;
-      const lx = c * dx - s * dy, ly = s * dx + c * dy;
-      const a = (i / n) * Math.PI * 2;
-      // blend: towards current shape, and a little towards a circle to stay healthy
-      this.qx[i] += (lx - this.qx[i]) * rate + (Math.cos(a) * this.r - this.qx[i]) * rate * 0.06;
-      this.qy[i] += (ly - this.qy[i]) * rate + (Math.sin(a) * this.r - this.qy[i]) * rate * 0.06;
-      mx += this.qx[i]; my += this.qy[i];
-    }
-    mx /= n; my /= n;
-    let A = 0;
-    for (let i = 0; i < n; i++) { this.qx[i] -= mx; this.qy[i] -= my; }
-    for (let i = 0, j = n - 1; i < n; j = i++) A += this.qx[j] * this.qy[i] - this.qx[i] * this.qy[j];
-    A *= 0.5;
-    if (!(A > this.A0 * 0.3)) { this.resetShape(); return; }
-    const f = Math.sqrt(this.A0 / A);
-    for (let i = 0; i < n; i++) {
-      this.qx[i] *= f; this.qy[i] *= f;
-      // keep every rest vertex within a sane distance of the centre
-      const d = Math.hypot(this.qx[i], this.qy[i]);
-      const lo = this.r * 0.45, hi = this.r * 1.7;
-      if (d < lo || d > hi) { const t = clamp(d, lo, hi) / (d || 1); this.qx[i] *= t; this.qy[i] *= t; }
-    }
-  }
+
   resetShape() {
     for (let i = 0; i < this.n; i++) {
       const a = (i / this.n) * Math.PI * 2;
@@ -252,6 +244,8 @@ class Blob {
 
 // ---------- game state ----------
 let blobs = [], queue = [], sel = 0, score = 0, running = false, gameOver = false;
+const MERGE_GAP = 0.22;   // seconds between consecutive merges
+let mergeWait = 0;
 let lastLaunch = 0, simTime = 0, dangerLevel = 0, mergeFx = [], shake = 0;
 
 function pickL() {
@@ -266,30 +260,30 @@ function pickL() {
 }
 
 function newGame() {
-  blobs = []; score = 0; gameOver = false; sel = 0; mergeFx = []; dangerLevel = 0;
+  blobs = []; score = 0; gameOver = false; mergeWait = 0; sel = 0; mergeFx = []; dangerLevel = 0;
   queue = [pickL(), pickL(), pickL()];
   updateHud(); save();
 }
 
 // ---------- physics ----------
+const SKIN = 0.45;                 // contact thickness: blobs touch before they overlap
+let GX = 0, GY = G;                // current gravity (tilt-controlled)
 const contacts = [];
 function collidePair(A, B) {
-  // particles of A inside polygon B
+  // A's skin vertices against B's skin edges
   const n = B.n, bx = B.x, by = B.y;
+  const ex0 = B.x0 - SKIN, ex1 = B.x1 + SKIN, ey0 = B.y0 - SKIN, ey1 = B.y1 + SKIN;
   let touched = false;
   for (let i = 0; i < A.n; i++) {
     const px = A.x[i], py = A.y[i];
-    if (px < B.x0 || px > B.x1 || py < B.y0 || py > B.y1) continue;
+    if (px < ex0 || px > ex1 || py < ey0 || py > ey1) continue;
     let inside = false;
     for (let a = 0, b = n - 1; a < n; b = a++) {
       if (((by[a] > py) !== (by[b] > py)) && (px < (bx[b] - bx[a]) * (py - by[a]) / (by[b] - by[a]) + bx[a])) inside = !inside;
     }
-    if (!inside) continue;
-    touched = true;
-    // closest edge
     let bestD = 1e9, bj = 0, bt = 0, qx = 0, qy = 0;
     for (let j = 0; j < n; j++) {
-      const k = (j + 1) % n;
+      const k = j + 1 === n ? 0 : j + 1;
       const ex = bx[k] - bx[j], ey = by[k] - by[j];
       const L2 = ex * ex + ey * ey || 1e-9;
       let t = ((px - bx[j]) * ex + (py - by[j]) * ey) / L2;
@@ -298,75 +292,132 @@ function collidePair(A, B) {
       const d = (cx - px) * (cx - px) + (cy - py) * (cy - py);
       if (d < bestD) { bestD = d; bj = j; bt = t; qx = cx; qy = cy; }
     }
-    const depth = Math.sqrt(bestD);
-    if (depth < 1e-6) continue;
-    const nx = (qx - px) / depth, ny = (qy - py) / depth;
-    const wp = A.im, w0 = B.im, bk = (bj + 1) % n;
+    const dist = Math.sqrt(bestD);
+    if (!inside && dist >= SKIN) continue;
+    let nx, ny, depth;
+    if (dist < 1e-6) {           // exactly on the edge: use the edge normal
+      const k = bj + 1 === n ? 0 : bj + 1;
+      const ex = bx[k] - bx[bj], ey = by[k] - by[bj], l = Math.hypot(ex, ey) || 1;
+      nx = ey / l; ny = -ex / l; depth = SKIN;
+    } else if (inside) { nx = (qx - px) / dist; ny = (qy - py) / dist; depth = dist + SKIN; }
+    else { nx = (px - qx) / dist; ny = (py - qy) / dist; depth = SKIN - dist; }
+    touched = true;
+    const wp = A.im, w0 = B.im, bk = bj + 1 === n ? 0 : bj + 1;
     const s0 = 1 - bt, s1 = bt;
     const denom = wp + w0 * (s0 * s0 + s1 * s1);
-    const lam = Math.min(depth, 2.5) / denom;
+    const lam = Math.min(depth, 2) / denom;
     A.x[i] += nx * lam * wp; A.y[i] += ny * lam * wp;
     B.x[bj] -= nx * lam * w0 * s0; B.y[bj] -= ny * lam * w0 * s0;
     B.x[bk] -= nx * lam * w0 * s1; B.y[bk] -= ny * lam * w0 * s1;
-    // friction: damp relative tangential motion of the particle
+    // friction: damp relative sliding along the contact
     const tx = -ny, ty = nx;
     const evx = (B.x[bj] - B.ox[bj]) * s0 + (B.x[bk] - B.ox[bk]) * s1;
     const evy = (B.y[bj] - B.oy[bj]) * s0 + (B.y[bk] - B.oy[bk]) * s1;
     const rv = (A.x[i] - A.ox[i] - evx) * tx + (A.y[i] - A.oy[i] - evy) * ty;
-    const f = rv * 0.35 * wp / denom;
+    const f = rv * 0.25 * wp / denom;
     A.x[i] -= tx * f; A.y[i] -= ty * f;
   }
   return touched;
 }
 
+// ---------- tilt & shake (accelerometer) ----------
+// accelerationIncludingGravity is the reaction to gravity in screen axes (x right, y up), so world
+// gravity (x right, y down) is (-ax, +ay). Quick changes come through too, so shaking the phone sloshes.
+let tiltRaw = null;
+window.addEventListener("devicemotion", e => {
+  const a = e.accelerationIncludingGravity;
+  if (a && a.x != null && a.y != null) tiltRaw = { x: -a.x, y: a.y };
+});
+const MAX_TILT = 1.1;   // radians from straight down (~63°) so blobs can't pour out of the top
+function updateGravity() {
+  let tx = 0, ty = G;
+  if (settings.tilt && tiltRaw) {
+    const m = Math.hypot(tiltRaw.x, tiltRaw.y);
+    const w = clamp((m - 1.5) / 3, 0, 1);            // phone lying flat: fall back to plain "down"
+    const ang = clamp(Math.atan2(tiltRaw.x, tiltRaw.y), -MAX_TILT, MAX_TILT) * w;
+    const mag = G * (1 - w) + G * clamp(m / 9.81, 0.6, 1.8) * w;
+    tx = Math.sin(ang) * mag; ty = Math.cos(ang) * mag;
+  }
+  GX += (tx - GX) * 0.25; GY += (ty - GY) * 0.25;
+}
+
 function walls(b) {
   for (let i = 0; i < b.n; i++) {
-    if (b.x[i] < 0) { b.x[i] = 0; b.oy[i] += (b.y[i] - b.oy[i]) * 0.3; }
-    else if (b.x[i] > W) { b.x[i] = W; b.oy[i] += (b.y[i] - b.oy[i]) * 0.3; }
-    if (b.y[i] > H) { b.y[i] = H; b.ox[i] += (b.x[i] - b.ox[i]) * 0.5; }
+    if (b.x[i] < 0) { b.x[i] = 0; b.oy[i] += (b.y[i] - b.oy[i]) * 0.25; }
+    else if (b.x[i] > W) { b.x[i] = W; b.oy[i] += (b.y[i] - b.oy[i]) * 0.25; }
+    if (b.y[i] > H) { b.y[i] = H; b.ox[i] += (b.x[i] - b.ox[i]) * 0.4; }
   }
 }
 
+function pointInBlob(B, px, py) {
+  let inside = false;
+  for (let a = 0, b = B.n - 1; a < B.n; b = a++) {
+    if (((B.y[a] > py) !== (B.y[b] > py)) && (px < (B.x[b] - B.x[a]) * (py - B.y[a]) / (B.y[b] - B.y[a]) + B.x[a])) inside = !inside;
+  }
+  return inside;
+}
+
 function substep() {
-  const g = G * DT * DT;
+  const gx = GX * DT * DT, gy = GY * DT * DT;
   for (const b of blobs) {
     for (let i = 0; i < b.n; i++) {
-      let vx = (b.x[i] - b.ox[i]) * 0.998, vy = (b.y[i] - b.oy[i]) * 0.998;
+      let vx = (b.x[i] - b.ox[i]) * 0.999, vy = (b.y[i] - b.oy[i]) * 0.999;
       const sp = Math.hypot(vx, vy);
-      if (sp > 2.2) { vx *= 2.2 / sp; vy *= 2.2 / sp; }
+      if (sp > 1.8) { vx *= 1.8 / sp; vy *= 1.8 / sp; }
       b.ox[i] = b.x[i]; b.oy[i] = b.y[i];
-      b.x[i] += vx; b.y[i] += vy + g;
+      b.x[i] += vx + gx; b.y[i] += vy + gy;
     }
   }
   contacts.length = 0;
   for (let it = 0; it < ITER; it++) {
-    for (const b of blobs) { b.shapeMatch(clamp(0.16 - 0.007 * b.L, 0.07, 0.16), 0.45); }
-    for (const b of blobs) b.bbox();
+    for (const b of blobs) { b.solve(); b.bbox(); }
     for (let i = 0; i < blobs.length; i++) {
       const A = blobs[i];
       for (let j = i + 1; j < blobs.length; j++) {
         const B = blobs[j];
-        if (A.x1 < B.x0 || B.x1 < A.x0 || A.y1 < B.y0 || B.y1 < A.y0) continue;
+        if (A.x1 + SKIN < B.x0 || B.x1 + SKIN < A.x0 || A.y1 + SKIN < B.y0 || B.y1 + SKIN < A.y0) continue;
         const t1 = collidePair(A, B);
         B.bbox(); A.bbox();
         const t2 = collidePair(B, A);
+        A.bbox(); B.bbox();
         if ((t1 || t2) && A.L === B.L && it === 0) contacts.push(A, B);
       }
     }
     for (const b of blobs) walls(b);
   }
-  // merges
-  if (contacts.length) {
-    const gone = new Set();
+  // merges: one at a time, then a short pause, so chain reactions play out step by step
+  if (contacts.length && mergeWait <= 0) {
+    let pick = -1;
     for (let k = 0; k < contacts.length; k += 2) {
-      const A = contacts[k], B = contacts[k + 1];
-      if (gone.has(A) || gone.has(B) || A.L >= MAX_L) continue;
-      gone.add(A); gone.add(B);
-      merge(A, B);
+      const A = contacts[k];
+      if (A.L >= MAX_L || A.grow < 1) continue;      // a blob still swelling from its own merge waits
+      if (pick < 0 || A.L < contacts[pick].L) pick = k;  // smallest pair first, so cascades climb upward
     }
-    if (gone.size) blobs = blobs.filter(b => !gone.has(b));
+    if (pick >= 0) {
+      const A = contacts[pick], B = contacts[pick + 1];
+      merge(A, B);
+      blobs = blobs.filter(b => b !== A && b !== B);
+      mergeWait = MERGE_GAP;
+    }
   }
 }
+
+// safety net: if a small blob ever ends up wrapped inside a bigger one, walk it back out
+function unswallow() {
+  for (const A of blobs) {
+    A.centre();
+    for (const B of blobs) {
+      if (A === B || A.r > B.r || A.cx < B.x0 || A.cx > B.x1 || A.cy < B.y0 || A.cy > B.y1) continue;
+      if (!pointInBlob(B, A.cx, A.cy)) continue;
+      B.centre();
+      let dx = A.cx - B.cx, dy = A.cy - B.cy; const d = Math.hypot(dx, dy);
+      if (d < 0.5) { dx = 0; dy = -1; } else { dx /= d; dy /= d; }
+      const step = 1.2;
+      for (let i = 0; i < A.n; i++) { A.x[i] += dx * step; A.y[i] += dy * step; A.ox[i] += dx * step; A.oy[i] += dy * step; }
+    }
+  }
+}
+
 
 function merge(A, B) {
   A.centre(); B.centre();
@@ -395,7 +446,7 @@ function launch(slot, tx, ty) {
   const dx = tx - s.x, dy = ty - s.y;
   const dist = Math.hypot(dx, dy);
   const T = clamp(dist / 230, 0.1, 0.32);
-  const vx = dx / T, vy = dy / T - 0.5 * G * T;
+  const vx = dx / T - 0.5 * GX * T, vy = dy / T - 0.5 * GY * T;
   const b = new Blob(L, s.x, s.y, 1);
   b.place(clamp(s.x, b.r * 0.5, W - b.r * 0.5), s.y, vx, vy);
   blobs.push(b);
@@ -407,8 +458,11 @@ function launch(slot, tx, ty) {
 }
 
 function frameUpdate() {
+  updateGravity();
   for (let s = 0; s < SUB; s++) substep();
+  unswallow();
   simTime += FDT;
+  if (mergeWait > 0) mergeWait -= FDT;
   let maxDanger = 0;
   for (let k = blobs.length - 1; k >= 0; k--) {
     const b = blobs[k];
@@ -420,7 +474,6 @@ function frameUpdate() {
     b.age += FDT;
     if (b.grow < 1) b.grow = Math.min(1, b.grow + FDT * 2.2);
     if (b.flash > 0) b.flash = Math.max(0, b.flash - FDT * 3);
-    b.plastic(0.07);
     b.bbox();
     // danger: a settled blob whose top sticks out over the rim
     const [vx, vy] = b.velocity();
@@ -670,7 +723,7 @@ function fmt(n) { return n.toLocaleString(); }
 function updateHud() { $("score").textContent = fmt(score); $("best").textContent = fmt(Math.max(best, score)); }
 function anyOverlay() { return [...document.querySelectorAll(".overlay")].some(o => o.classList.contains("show")); }
 function show(id, on) { $(id).classList.toggle("show", on); }
-function syncToggles() { $("tSound").classList.toggle("on", settings.sound); $("tHaptic").classList.toggle("on", settings.haptic); }
+function syncToggles() { $("tSound").classList.toggle("on", settings.sound); $("tHaptic").classList.toggle("on", settings.haptic); $("tTilt").classList.toggle("on", settings.tilt); }
 
 $("menuBtn").onclick = () => { if (!gameOver) { show("menu", true); save(); } };
 $("bResume").onclick = () => show("menu", false);
@@ -681,6 +734,7 @@ $("bYes").onclick = () => { show("confirm", false); newGame(); };
 $("bNo").onclick = () => { show("confirm", false); show("menu", true); };
 $("bAgain").onclick = () => { show("over", false); newGame(); };
 $("tSound").onclick = () => { settings.sound = !settings.sound; lsSet("squish.settings", settings); syncToggles(); };
+$("tTilt").onclick = () => { settings.tilt = !settings.tilt; lsSet("squish.settings", settings); syncToggles(); };
 $("tHaptic").onclick = () => { settings.haptic = !settings.haptic; lsSet("squish.settings", settings); syncToggles(); if (settings.haptic) haptic(1); };
 
 function startPlaying() {
@@ -721,7 +775,7 @@ requestAnimationFrame(loop);
 // test hook (harmless in the app)
 window.__squish = { get blobs() { return blobs; }, get score() { return score; }, get queue() { return queue; },
   get over() { return gameOver; }, launch, frameUpdate, newGame, startPlaying,
-  set sel(v) { sel = v; }, Blob, pushBlob: b => blobs.push(b) };
+  TUNE, set sel(v) { sel = v; }, Blob, pushBlob: b => blobs.push(b), setTilt: (x, y) => { tiltRaw = { x, y }; }, get g() { return [GX, GY]; } };
 </script>
 </body>
 </html>
