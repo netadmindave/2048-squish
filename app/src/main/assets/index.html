@@ -14,8 +14,12 @@
   .stat { font-size: 11px; letter-spacing: .08em; color: #8a8a96; text-transform: uppercase; line-height: 1.2; }
   .stat b { display: block; font-size: 22px; color: #fff; letter-spacing: 0; font-variant-numeric: tabular-nums; }
   #bestBox { text-align: right; }
+  #diffLbl { text-align: center; font-size: 11px; letter-spacing: .14em; text-transform: uppercase; color: #8a8a96; margin-top: 2px; }
+  .seg { display: flex; gap: 6px; padding: 4px 0 8px; }
+  .seg button { flex: 1; padding: 10px 0; border-radius: 12px; border: 0; background: #262630; color: #bbb; font-size: 14px; font-weight: 700; }
+  .seg button.on { background: #3346ff; color: #fff; }
   h1 { margin: 0; font-size: 26px; white-space: nowrap; font-weight: 900; letter-spacing: .01em; text-align: center; }
-  #menuBtn { position: absolute; right: 10px; top: 58px; width: 40px; height: 40px; border-radius: 12px;
+  #menuBtn { position: absolute; right: 10px; top: 14px; width: 40px; height: 40px; border-radius: 12px;
     border: 0; background: #1b1b20; color: #ddd; font-size: 20px; z-index: 2; }
   #wrap { position: relative; flex: 1 1 auto; }
   canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
@@ -38,11 +42,6 @@
   .toggle.on { background: #3346ff; }
   .toggle.on::after { left: 25px; background: #fff; }
   .big { font-size: 44px; font-weight: 900; margin: 6px 0 2px; font-variant-numeric: tabular-nums; }
-  #tapToPlay { position: absolute; left: 0; right: 0; bottom: 18%; text-align: center; font-style: italic;
-    font-family: "Brush Script MT", cursive; font-size: 30px; color: #fff; pointer-events: none;
-    animation: pulse 1.6s ease-in-out infinite; z-index: 3; display: none; }
-  #tapToPlay.show { display: block; }
-  @keyframes pulse { 0%,100% { opacity: .35 } 50% { opacity: 1 } }
   #help ul { text-align: left; color: #b8b8c4; font-size: 14px; line-height: 1.5; padding-left: 20px; margin: 8px 0; }
 </style>
 </head>
@@ -50,16 +49,16 @@
 <div id="app">
   <header>
     <div class="stat">Score<b id="score">0</b></div>
-    <h1>2048 Squish</h1>
+    <div><h1>2048 Squish</h1><div id="diffLbl"></div></div>
     <div class="stat" id="bestBox">Best<b id="best">0</b></div>
   </header>
   <div id="wrap">
     <canvas id="cv"></canvas>
     <button id="menuBtn" aria-label="Menu">&#9776;</button>
-    <div id="tapToPlay">tap to play</div>
 
     <div class="overlay" id="menu"><div class="card">
       <h2>Paused</h2>
+      <div class="seg" id="diffSeg"><button data-d="easy">Easy</button><button data-d="medium">Medium</button><button data-d="hard">Hard</button></div>
       <div class="row">Sound <button class="toggle" id="tSound"></button></div>
       <div class="row">Vibration <button class="toggle" id="tHaptic"></button></div>
       <div class="row">Tilt &amp; shake <button class="toggle" id="tTilt"></button></div>
@@ -73,6 +72,7 @@
       <ul>
         <li>Pick a blob from the tray at the top (tap it; the outlined one is selected).</li>
         <li>Drag to aim and let go to fling it into the box. A quick tap drops it where you tap.</li>
+        <li>Difficulty (in the menu): Easy deals a mix of numbers, Medium only 1 to 8, Hard only 1s.</li>
         <li>Two blobs with the same number squish together into one worth double.</li>
         <li>Tilt the phone to slosh the blobs around, or give it a shake. (Turn this off in the menu.)</li>
         <li>If a blob stays poking out over the top of the box, the game is over.</li>
@@ -88,7 +88,7 @@
     </div></div>
 
     <div class="overlay" id="confirm"><div class="card">
-      <h2>New game?</h2>
+      <h2 id="cTitle">New game?</h2>
       <p>Your current game will be lost.</p>
       <button class="btn primary" id="bYes">Start over</button>
       <button class="btn" id="bNo">Cancel</button>
@@ -99,9 +99,10 @@
 <script>
 "use strict";
 // ---------- constants ----------
-const W = 100, H = 100;          // box interior (world units, y down; rim at y=0, floor at y=H)
+const W = 100;                   // box width (world units, y down; rim at y=0, floor at y=H)
+let H = 160;                     // box height: set by resize() so the box fills the screen
 const TRAY_Y = -13;              // tray (queue) centre line above the box
-const VIEW_TOP = -24, VIEW_BOT = H + 5;
+const VIEW_TOP = -22, FLOOR_PAD = 6;
 const G = 330;                   // gravity
 const SUB = 5, FDT = 1 / 60, DT = FDT / SUB;
 const ITER = 3;
@@ -110,15 +111,17 @@ const MAX_L = 20;
 const COLORS = ["#ff3b3b","#ffa726","#ffd84f","#2bf0b4","#2e86ff","#9b30ff","#ff2ea6","#ff6a2b",
   "#d7f72b","#39e639","#2ef2f2","#3346ff","#e9e9ff","#ffb3e6","#8c6bff","#ffd700",
   "#00c2a8","#ff5e7e","#7dff8a","#ffffff","#ffffff"];
-const radiusOf = L => 5 + 1.55 * L;
+const radiusOf = L => 5 + 1.5 * Math.min(L, 6) + 0.85 * Math.max(0, L - 6);
 const valueOf = L => Math.pow(2, L);
 const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
 
 // ---------- persistent settings ----------
 function lsGet(k, d) { try { const v = localStorage.getItem(k); return v === null ? d : JSON.parse(v); } catch (e) { return d; } }
 function lsSet(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} }
-const settings = Object.assign({ sound: true, haptic: true, tilt: true }, lsGet("squish.settings", {}));
-let best = lsGet("squish.best", 0);
+const settings = Object.assign({ sound: true, haptic: true, tilt: true, diff: "easy" }, lsGet("squish.settings", {}));
+const bestKey = () => "squish.best." + settings.diff;
+if (lsGet("squish.best.easy", null) === null) lsSet("squish.best.easy", lsGet("squish.best", 0));  // carry over the old best
+let best = lsGet(bestKey(), 0);
 
 // ---------- blob ----------
 let nextId = 1;
@@ -249,6 +252,9 @@ let mergeWait = 0;
 let lastLaunch = 0, simTime = 0, dangerLevel = 0, mergeFx = [], shake = 0;
 
 function pickL() {
+  const d = settings.diff;
+  if (d === "hard") return 0;                              // only 1s
+  if (d === "medium") return Math.floor(Math.random() * 4); // 1, 2, 4 or 8
   let maxL = 3;
   for (const b of blobs) if (b.L > maxL) maxL = b.L;
   const hi = clamp(maxL - 3, 4, 7);
@@ -490,7 +496,7 @@ function frameUpdate() {
 function endGame() {
   gameOver = true;
   let big = 0; for (const b of blobs) big = Math.max(big, b.L);
-  if (score > best) { best = score; lsSet("squish.best", best); }
+  if (score > best) { best = score; lsSet(bestKey(), best); }
   document.getElementById("oScore").textContent = score.toLocaleString();
   document.getElementById("oInfo").textContent = "Biggest blob: " + valueOf(big).toLocaleString() + "  ·  Best: " + best.toLocaleString();
   document.getElementById("over").classList.add("show");
@@ -506,10 +512,11 @@ function resize() {
   const r = cv.getBoundingClientRect();
   DPR = window.devicePixelRatio || 1;
   cv.width = Math.round(r.width * DPR); cv.height = Math.round(r.height * DPR);
-  const fw = W + 12, fh = VIEW_BOT - VIEW_TOP;
-  S = Math.min(r.width / fw, r.height / fh);
+  // width sets the scale; the box then runs from under the tray to the bottom of the screen
+  S = r.width / (W + 10);
+  H = Math.max(90, r.height / S + VIEW_TOP - FLOOR_PAD);
   OX = (r.width - W * S) / 2;
-  OY = (r.height - fh * S) / 2 - VIEW_TOP * S;
+  OY = -VIEW_TOP * S;
 }
 window.addEventListener("resize", resize);
 
@@ -646,7 +653,6 @@ function slotAt(p) {
 }
 let down = null;
 cv.addEventListener("pointerdown", e => {
-  if (!running) { startPlaying(); return; }
   if (gameOver) return;
   const p = toWorld(e);
   const k = slotAt(p);
@@ -693,7 +699,7 @@ function haptic(kind) { if (!settings.haptic) return; try { window.Android && An
 const r2 = v => Math.round(v * 100) / 100;
 function save() {
   if (gameOver) return;
-  const st = { score, queue, sel, blobs: blobs.map(b => ({
+  const st = { diff: settings.diff, score, queue, sel, blobs: blobs.map(b => ({
     L: b.L, g: r2(b.grow), x: Array.from(b.x, r2), y: Array.from(b.y, r2),
     vx: Array.from(b.x, (v, i) => r2(v - b.ox[i])), vy: Array.from(b.y, (v, i) => r2(v - b.oy[i])),
     qx: Array.from(b.qx, r2), qy: Array.from(b.qy, r2) })) };
@@ -713,6 +719,7 @@ function load() {
       b.age = 5; b.centre(); return b;
     });
     queue = st.queue; sel = st.sel || 0; score = st.score || 0;
+    if (st.diff && st.diff !== settings.diff) { settings.diff = st.diff; best = lsGet(bestKey(), 0); }
     return true;
   } catch (e) { return false; }
 }
@@ -720,7 +727,10 @@ function load() {
 // ---------- UI ----------
 const $ = id => document.getElementById(id);
 function fmt(n) { return n.toLocaleString(); }
-function updateHud() { $("score").textContent = fmt(score); $("best").textContent = fmt(Math.max(best, score)); }
+function updateHud() {
+  $("diffLbl").textContent = settings.diff;
+  document.querySelectorAll("#diffSeg button").forEach(b => b.classList.toggle("on", b.dataset.d === settings.diff));
+  $("score").textContent = fmt(score); $("best").textContent = fmt(Math.max(best, score)); }
 function anyOverlay() { return [...document.querySelectorAll(".overlay")].some(o => o.classList.contains("show")); }
 function show(id, on) { $(id).classList.toggle("show", on); }
 function syncToggles() { $("tSound").classList.toggle("on", settings.sound); $("tHaptic").classList.toggle("on", settings.haptic); $("tTilt").classList.toggle("on", settings.tilt); }
@@ -729,8 +739,17 @@ $("menuBtn").onclick = () => { if (!gameOver) { show("menu", true); save(); } };
 $("bResume").onclick = () => show("menu", false);
 $("bHow").onclick = () => { show("menu", false); show("help", true); };
 $("bHelpOk").onclick = () => { show("help", false); lsSet("squish.seenHelp", true); };
-$("bNew").onclick = () => { show("menu", false); show("confirm", true); };
-$("bYes").onclick = () => { show("confirm", false); newGame(); };
+let pendingDiff = null;
+function setDiff(d) { settings.diff = d; lsSet("squish.settings", settings); best = lsGet(bestKey(), 0); newGame(); }
+$("bNew").onclick = () => { pendingDiff = null; $("cTitle").textContent = "New game?"; show("menu", false); show("confirm", true); };
+document.querySelectorAll("#diffSeg button").forEach(b => b.onclick = () => {
+  const d = b.dataset.d;
+  if (d === settings.diff) return;
+  if (!blobs.length) { setDiff(d); return; }          // nothing to lose: switch right away
+  pendingDiff = d; $("cTitle").textContent = "Start a new " + d + " game?";
+  show("menu", false); show("confirm", true);
+});
+$("bYes").onclick = () => { show("confirm", false); if (pendingDiff) setDiff(pendingDiff); else newGame(); pendingDiff = null; };
 $("bNo").onclick = () => { show("confirm", false); show("menu", true); };
 $("bAgain").onclick = () => { show("over", false); newGame(); };
 $("tSound").onclick = () => { settings.sound = !settings.sound; lsSet("squish.settings", settings); syncToggles(); };
@@ -738,7 +757,7 @@ $("tTilt").onclick = () => { settings.tilt = !settings.tilt; lsSet("squish.setti
 $("tHaptic").onclick = () => { settings.haptic = !settings.haptic; lsSet("squish.settings", settings); syncToggles(); if (settings.haptic) haptic(1); };
 
 function startPlaying() {
-  running = true; $("tapToPlay").classList.remove("show");
+  running = true;
   if (!lsGet("squish.seenHelp", false)) show("help", true);
 }
 
@@ -769,7 +788,7 @@ function loop(now) {
 resize(); syncToggles();
 if (!load()) newGame();
 updateHud();
-$("tapToPlay").classList.add("show");
+startPlaying();
 requestAnimationFrame(loop);
 
 // test hook (harmless in the app)
