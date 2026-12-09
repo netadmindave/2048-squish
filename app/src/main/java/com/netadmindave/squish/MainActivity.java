@@ -1,4 +1,4 @@
-package com.dave.squish;
+package com.netadmindave.squish;
 
 import android.app.Activity;
 import android.graphics.Color;

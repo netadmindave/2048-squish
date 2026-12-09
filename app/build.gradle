@@ -1,10 +1,10 @@
 plugins { id 'com.android.application' }
 
 android {
-    namespace 'com.dave.squish'
+    namespace 'com.netadmindave.squish'
     compileSdk 34
     defaultConfig {
-        applicationId 'com.dave.squish'
+        applicationId 'com.netadmindave.squish'
         minSdk 26
         targetSdk 34
         versionCode 4
